@@ -1333,76 +1333,24 @@ bool TriangleSetGeometryAlgorithms< DataTypes >::computeSegmentTriangleIntersect
     const typename DataTypes::Coord& c2 = coords[tri[2]];
     type::fixed_array<Vec3, 3> triP = { Vec3(c0[0], c0[1], c0[2]), Vec3(c1[0], c1[1], c1[2]), Vec3(c2[0], c2[1], c2[2]) };
 
-    // All tolerances are relative to the triangle size so the result does not depend on the mesh scale
-    const Real triSize = std::max({ (triP[1] - triP[0]).norm(), (triP[2] - triP[1]).norm(), (triP[0] - triP[2]).norm() });
-    Vec3 v_normal = (triP[2] - triP[0]).cross(triP[1] - triP[0]);
-    const Real normalNorm = v_normal.norm();
-    if (normalNorm <= std::numeric_limits<Real>::epsilon() * triSize * triSize)
-    {
-        msg_warning() << "computeSegmentTriangleIntersectionInPlane: triangle " << triId << " is degenerated.";
-        return false;
-    }
-    v_normal /= normalNorm;
-
-    // Project A and B into triangle plan
-    const Vec3 pa_proj = ptA - v_normal * dot(ptA - triP[0], v_normal);
-    const Vec3 pb_proj = ptB - v_normal * dot(ptB - triP[0], v_normal);
-    const Vec3 vecAB = pb_proj - pa_proj;
-    const Real lengthAB = vecAB.norm();
-    if (lengthAB <= EQUALITY_THRESHOLD * triSize)
+    type::fixed_array<bool, 3> crossedEdges;
+    Vec3 edgeCoefs;
+    if (!sofa::geometry::Triangle::segmentIntersectionInPlane(triP[0], triP[1], triP[2], ptA, ptB, crossedEdges, edgeCoefs))
         return false;
 
-    // Side of each vertex regarding line (AB), as a distance in triangle size unit. Vertices close to the line are snapped on it,
-    // so an edge is crossed by the line if and only if its 2 vertices are on different sides or one of them is on the line.
-    type::fixed_array<Real, 3> vSide;
-    for (unsigned int i = 0; i < 3; ++i)
-    {
-        vSide[i] = dot(v_normal, vecAB.cross(triP[i] - pa_proj)) / (lengthAB * triSize);
-        if (std::abs(vSide[i]) < EQUALITY_THRESHOLD)
-            vSide[i] = 0;
-    }
-
-    // check intersection between AB and each edge of the triangle
-    const Real paramThreshold = EQUALITY_THRESHOLD * triSize / lengthAB;
+    // Local edge i of the geometry is opposite to local vertex i, its coefficient is the one of vertex i+1
     const sofa::type::fixed_array<EdgeID, 3>& edgesInTri = this->m_topology->getEdgesInTriangle(triId);
     for (const EdgeID& edgeId : edgesInTri)
     {
         const Edge& edge = this->m_topology->getEdge(edgeId);
-        Edge localIds;
-        for (int i = 0; i < 2; i++)
-        {
-            for (int j = 0; j < 3; j++)
-            {
-                if (edge[i] == tri[j])
-                {
-                    localIds[i] = j;
-                    break;
-                }
-            }
-        }
-
-        const Real s0 = vSide[localIds[0]];
-        const Real s1 = vSide[localIds[1]];
-        Real coef0 = 0; // barycentric coefficient of edge[0]
-        if (s0 == 0 && s1 == 0) // edge colinear to AB, not considered
-            continue;
-        else if (s0 == 0)
-            coef0 = 1;
-        else if (s1 == 0)
-            coef0 = 0;
-        else if ((s0 > 0) == (s1 > 0)) // both vertices on the same side
-            continue;
-        else
-            coef0 = s1 / (s1 - s0);
-
-        // intersection with the line (AB) should be inside the segment [AB]
-        const Vec3 pInter = triP[localIds[0]] * coef0 + triP[localIds[1]] * (1 - coef0);
-        const Real param = dot(pInter - pa_proj, vecAB) / (lengthAB * lengthAB);
-        if (param < -paramThreshold || param > 1 + paramThreshold)
+        const int localV0 = this->m_topology->getVertexIndexInTriangle(tri, edge[0]);
+        const int localV1 = this->m_topology->getVertexIndexInTriangle(tri, edge[1]);
+        const int localEdge = 3 - localV0 - localV1;
+        if (!crossedEdges[localEdge])
             continue;
 
         intersectedEdges.push_back(edgeId);
-        baryCoefs.push_back(coef0);
+        baryCoefs.push_back(localV0 == (localEdge + 1) % 3 ? edgeCoefs[localEdge] : 1 - edgeCoefs[localEdge]);
     }
 
     return !intersectedEdges.empty();
