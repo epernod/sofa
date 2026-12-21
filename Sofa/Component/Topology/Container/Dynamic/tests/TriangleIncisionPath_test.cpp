@@ -585,6 +585,47 @@ TEST_F(TriangleIncisionPath_test, incision_allCentroidPairs)
 }
 
 
+/// Cut going straight through an interior vertex: the vertex is cloned like an edge point
+TEST_F(TriangleIncisionPath_test, incision_throughInteriorVertex)
+{
+    ASSERT_TRUE(load("mesh/square_2594_triangles.obj"));
+    const Index nbrVertices = m_topo->getNbPoints();
+    Failures f;
+    int nbrTested = 0;
+    for (Index v = 0; v < nbrVertices; v += 37)
+    {
+        ASSERT_TRUE(load("mesh/square_2594_triangles.obj"));
+        if (!isInteriorVertex(v))
+            continue;
+        const Index ta = m_topo->getTrianglesAroundVertex(v)[0];
+        const Vec3 A = center(ta);
+        const Vec3 B = pos(v) + (pos(v) - A) * 3.0;
+        const Index tb = locate(B);
+        if (tb == sofa::InvalidID)
+            continue;
+
+        m_topo->d_checkTopology.setValue(true);
+        const Index nbrPoints = m_topo->getNbPoints();
+        Real area = 0;
+        for (Index t = 0; t < m_topo->getNbTriangles(); ++t)
+            area += m_geo->computeTriangleArea(t);
+
+        const auto ptas = m_geo->computeIncisionPath(A, B, ta, tb);
+        const std::string context = "vertex " + std::to_string(v);
+        bool vertexCloned = false;
+        for (const auto& pta : ptas)
+            vertexCloned |= (pta->getAncestorType() == sofa::geometry::ElementType::POINT && pta->getIdPoint() == v && pta->getIdClone() != sofa::InvalidID);
+        if (!vertexCloned) { f.add("vertex not cloned", context); continue; }
+
+        nbrTested++;
+        m_geo->InciseAlongPath(A, B, ta, tb, ptas);
+        const std::string err = checkIncision(*this, A, B, ptas, nbrPoints, area);
+        if (!err.empty()) f.add(err, context);
+    }
+    EXPECT_GT(nbrTested, 20);
+    EXPECT_EQ(f.count, 0) << "over " << nbrTested << " cuts";
+}
+
 /// Same cut on scaled meshes gives the same mesh
 TEST_F(TriangleIncisionPath_test, incision_scaleInvariance)
 {
