@@ -25,7 +25,13 @@
 #include <sofa/component/topology/container/dynamic/TriangleSetTopologyContainer.h>
 #include <sofa/component/topology/container/dynamic/TriangleSetGeometryAlgorithms.h>
 #include <sofa/core/behavior/MechanicalState.h>
+#include <sofa/simpleapi/SimpleApi.h>
+#include <sofa/simulation/Node.h>
+#include <sofa/simulation/Simulation.h>
+#include <sofa/Modules.h>
 
+#include <cmath>
+#include <iomanip>
 #include <random>
 #include <set>
 #include <sstream>
@@ -656,5 +662,190 @@ TEST_F(TriangleIncisionPath_test, incision_scaleInvariance)
         }
     }
 }
+
+/// One benchmark cut between the centers of 2 triangles of plane_128_triangles, and the mesh expected after the cut
+struct CutScenario
+{
+    std::string name;
+    Index triA, triB;
+    Index nbrPointsFlat, nbrTrianglesFlat; ///< expected when cutting the flat plane
+    Index nbrPointsFallen, nbrTrianglesFallen; ///< expected when cutting after the plane has fallen
+};
+
+/// Name only, instead of the raw bytes gtest prints for an unknown parameter type
+void PrintTo(const CutScenario& s, std::ostream* os) { *os << s.name; }
+
+/**
+ * Benchmark cuts without snapping on a square plane fixed on its left and right sides and falling under gravity: the
+ * scene and the cases of the Tearing TriangleCut_benchmark scenes. Each cut is done on the flat plane and after the
+ * fall, between the current centers of the 2 triangles as the TriangleCuttingController does, then the simulation continues. Checked: topology, nbr of points and triangles, border of the slit, no pinched vertex, and
+ * finite positions after the simulation.
+ */
+class TriangleIncisionScenario_test : public BaseTest, public ::testing::WithParamInterface<CutScenario>
+{
+public:
+    static constexpr int s_nbrStepsFall = 40; ///< steps before the cut in the fallen case
+    static constexpr int s_nbrStepsAfterCut = 100;
+
+    void doSetUp() override
+    {
+        loadPlugins({ Sofa.Component.IntegrationScheme.Backward, Sofa.Component.LinearSolver.Iterative, Sofa.Component.IO.Mesh,
+            Sofa.Component.StateContainer, Sofa.Component.Topology.Container.Dynamic, Sofa.Component.Mass,
+            Sofa.Component.SolidMechanics.FEM.Elastic, Sofa.Component.Engine.Select, Sofa.Component.Constraint.Projective });
+    }
+
+    /// Plane of 40x40 in y=0, fixed on its sides x=-20 and x=20, gravity along -y
+    void createScene()
+    {
+        m_root = sofa::simpleapi::createRootNode(sofa::simulation::getSimulation(), "root");
+        m_root->setGravity({ 0, -9, 0 });
+        m_root->setDt(0.03);
+        sofa::simpleapi::createObject(m_root, "DefaultAnimationLoop");
+        sofa::simpleapi::createObject(m_root, "EulerImplicitIntegrationScheme");
+        sofa::simpleapi::createObject(m_root, "CGLinearSolver", { {"iterations", "40"}, {"tolerance", "1e-9"}, {"threshold", "1e-9"} });
+        sofa::simpleapi::createObject(m_root, "MeshOBJLoader", { {"name", "loader"}, {"filename", "mesh/plane_128_triangles.obj"}, {"scale3d", "10 10 10"} });
+        sofa::simpleapi::createObject(m_root, "MechanicalObject", { {"name", "dofs"}, {"position", "@loader.position"} });
+        sofa::simpleapi::createObject(m_root, "TriangleSetTopologyContainer", { {"name", "topo"}, {"triangles", "@loader.triangles"}, {"checkTopology", "1"} });
+        sofa::simpleapi::createObject(m_root, "TriangleSetTopologyModifier");
+        sofa::simpleapi::createObject(m_root, "TriangleSetGeometryAlgorithms", { {"template", "Vec3"} });
+        sofa::simpleapi::createObject(m_root, "DiagonalMass", { {"massDensity", "0.1"} });
+        sofa::simpleapi::createObject(m_root, "TriangularFEMForceField", { {"method", "large"}, {"poissonRatio", "0.45"}, {"youngModulus", "600"} });
+        sofa::simpleapi::createObject(m_root, "BoxROI", { {"name", "sides"}, {"box", "-20.1 -1 -20.1  -19.9 1 20.1  19.9 -1 -20.1  20.1 1 20.1"} });
+        sofa::simpleapi::createObject(m_root, "FixedProjectiveConstraint", { {"indices", "@sides.indices"} });
+        sofa::simulation::node::initRoot(m_root.get());
+
+        m_topo = m_root->get<TriangleSetTopologyContainer>();
+        m_geo = m_root->get<GeoAlgo>();
+        m_state = m_root->get<sofa::core::behavior::MechanicalState<sofa::defaulttype::Vec3Types>>();
+        ASSERT_NE(m_topo, nullptr);
+        ASSERT_NE(m_geo, nullptr);
+        ASSERT_NE(m_state, nullptr);
+    }
+
+    void animate(int nbrSteps)
+    {
+        for (int i = 0; i < nbrSteps; ++i)
+            sofa::simulation::node::animate(m_root.get());
+    }
+
+    Index nbrBorderEdges() const
+    {
+        Index n = 0;
+        for (Index e = 0; e < m_topo->getNbEdges(); ++e)
+            n += (m_topo->getTrianglesAroundEdge(e).size() == 1);
+        return n;
+    }
+
+    /// Vertex whose triangles do not form one fan connected through edges, i.e. the 2 sides of a cut still joined by this vertex
+    Index findPinchedVertex() const
+    {
+        for (Index v = 0; v < m_topo->getNbPoints(); ++v)
+        {
+            const auto& tav = m_topo->getTrianglesAroundVertex(v);
+            if (tav.empty())
+                continue;
+            std::set<Index> fan = { tav[0] };
+            for (bool grown = true; grown;)
+            {
+                grown = false;
+                for (const auto t : tav)
+                {
+                    if (fan.count(t))
+                        continue;
+                    for (const auto e : m_topo->getEdgesInTriangle(t))
+                        for (const auto n : m_topo->getTrianglesAroundEdge(e))
+                            if (n != t && fan.count(n)) { fan.insert(t); grown = true; }
+                }
+            }
+            if (fan.size() != tav.size())
+                return v;
+        }
+        return sofa::InvalidID;
+    }
+
+    /// Cuts between the current centers of the scenario triangles and checks the resulting topology
+    void cutAndCheck(const CutScenario& s, Index expectedNbrPoints, Index expectedNbrTriangles)
+    {
+        const Index ta = s.triA, tb = s.triB;
+        const Vec3 A(m_geo->computeTriangleCenter(ta)), B(m_geo->computeTriangleCenter(tb));
+        const Index nbrBorderBefore = nbrBorderEdges();
+
+        const auto ptas = m_geo->computeIncisionPath(A, B, ta, tb);
+        ASSERT_FALSE(ptas.empty());
+        m_geo->InciseAlongPath(A, B, ta, tb, ptas);
+
+        Index nbrCloned = 0, nbrOnVertex = 0;
+        for (const auto& pta : ptas)
+        {
+            nbrCloned += (pta->getIdClone() != sofa::InvalidID);
+            nbrOnVertex += (pta->getAncestorType() == sofa::geometry::ElementType::POINT);
+        }
+        Real sag = 0;
+        for (const auto& p : m_state->readPositions())
+            sag = std::max(sag, -p[1]);
+        std::cout << s.name << ": " << m_topo->getNbPoints() << ", " << m_topo->getNbTriangles() << "  // " << ptas.size()
+            << " path points, " << nbrOnVertex << " on a vertex, sag " << sag << std::endl;
+
+        EXPECT_TRUE(m_topo->checkTopology());
+        EXPECT_EQ(m_topo->getNbPoints(), expectedNbrPoints);
+        EXPECT_EQ(m_topo->getNbTriangles(), expectedNbrTriangles);
+        // the slit is a closed border: A, the cloned points, B, then the clones back to A
+        EXPECT_EQ(nbrBorderEdges(), nbrBorderBefore + 2 * (nbrCloned + 1));
+        EXPECT_EQ(findPinchedVertex(), sofa::InvalidID);
+    }
+
+    void checkFinitePositions() const
+    {
+        const auto x = m_state->readPositions();
+        for (Index i = 0; i < x.size(); ++i)
+        {
+            if (!std::isfinite(x[i][0]) || !std::isfinite(x[i][1]) || !std::isfinite(x[i][2]))
+            {
+                ADD_FAILURE() << "position of point " << i << " is not finite after the simulation";
+                return;
+            }
+        }
+    }
+
+    sofa::simulation::Node::SPtr m_root;
+    TriangleSetTopologyContainer* m_topo = nullptr;
+    GeoAlgo* m_geo = nullptr;
+    sofa::core::behavior::MechanicalState<sofa::defaulttype::Vec3Types>* m_state = nullptr;
+};
+
+/// Cut of the flat plane, then simulation
+TEST_P(TriangleIncisionScenario_test, cutFlat)
+{
+    const CutScenario& s = GetParam();
+    createScene();
+    cutAndCheck(s, s.nbrPointsFlat, s.nbrTrianglesFlat);
+    animate(s_nbrStepsAfterCut);
+    checkFinitePositions();
+    m_root.reset();
+}
+
+/// Cut after the plane has fallen, on the deformed surface, then simulation
+TEST_P(TriangleIncisionScenario_test, cutAfterFall)
+{
+    const CutScenario& s = GetParam();
+    createScene();
+    animate(s_nbrStepsFall);
+    cutAndCheck(s, s.nbrPointsFallen, s.nbrTrianglesFallen);
+    animate(s_nbrStepsAfterCut);
+    checkFinitePositions();
+    m_root.reset();
+}
+
+/// 06 goes through 6 grid vertices, 07 through 1 vertex, the others through no vertex. After the fall the surface is
+/// curved and 06 and 07 no longer go through vertices.
+INSTANTIATE_TEST_SUITE_P(BenchmarkCuts, TriangleIncisionScenario_test, ::testing::Values(
+    CutScenario{ "01_twoTriangles", 113, 49, 85, 134, 85, 134 },
+    CutScenario{ "02_shortHorizontal", 119, 68, 95, 144, 95, 144 },
+    CutScenario{ "03_longHorizontal", 104, 67, 111, 160, 111, 160 },
+    CutScenario{ "04_longVertical", 22, 47, 111, 160, 111, 160 },
+    CutScenario{ "05_longOblique", 40, 70, 113, 162, 113, 162 },
+    CutScenario{ "06_diagonalThroughVertices", 37, 61, 101, 144, 131, 180 },
+    CutScenario{ "07_obliqueThroughOneVertex", 96, 6, 104, 152, 109, 158 }),
+    [](const ::testing::TestParamInfo<CutScenario>& info) { return info.param.name; });
 
 } // namespace
